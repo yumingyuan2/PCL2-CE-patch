@@ -22,12 +22,15 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 API_ROOT = "https://api.github.com"
+RETRYABLE_HTTP_STATUSES = {502, 503, 504}
+MAX_API_ATTEMPTS = 4
 UPSTREAM = os.environ.get("UPSTREAM_REPOSITORY", "PCL-Community/PCL-CE")
 REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "")
 TOKEN = os.environ.get("GH_TOKEN", "")
@@ -49,14 +52,26 @@ def api(path: str, *, allow_not_found: bool = False):
     if TOKEN:
         headers["Authorization"] = f"Bearer {TOKEN}"
     request = urllib.request.Request(API_ROOT + path, headers=headers)
-    try:
-        with urllib.request.urlopen(request, timeout=45) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        if allow_not_found and error.code == 404:
-            return None
-        detail = error.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"GitHub API {path} failed: HTTP {error.code}: {detail}") from error
+    for attempt in range(1, MAX_API_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            status = error.code
+            with error:
+                if allow_not_found and error.code == 404:
+                    return None
+                if error.code not in RETRYABLE_HTTP_STATUSES or attempt == MAX_API_ATTEMPTS:
+                    detail = error.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(f"GitHub API {path} failed: HTTP {error.code}: {detail}") from error
+
+            delay = 2 ** (attempt - 1)
+            print(
+                f"warning: GitHub API {path} returned HTTP {status}; "
+                f"retrying in {delay}s (attempt {attempt + 1}/{MAX_API_ATTEMPTS})",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
 
 
 def release_version(tag: str) -> str:
